@@ -202,7 +202,9 @@ export default function EmailHistoryApp() {
               })}
               {customers.length === 0 ? (
                 <li className="px-1 py-6 text-sm text-[var(--mist)]">
-                  No customers match that search.
+                  {source === "sample" && deferredQuery.trim()
+                    ? "No match in sample data. Fill Databricks App Secrets to query live CIDs."
+                    : "No customers match that search."}
                 </li>
               ) : null}
             </ul>

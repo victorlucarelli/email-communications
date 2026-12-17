@@ -11,11 +11,23 @@ import type {
  *   catalog.schema.email_communications
  *
  * Preferred columns (aliases accepted in mapping):
- *   customer_id, customer_email, customer_name, subject,
+ *   customer_id / cid, customer_email, customer_name, subject,
  *   send_date (or date / sent_at), status, opened, opened_at
  */
 const TABLE_NAME_RE =
   /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*){0,2}$/;
+const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const CUSTOMER_ID_CANDIDATES = [
+  "customer_id",
+  "cid",
+  "customerid",
+  "user_id",
+  "userid",
+  "customer_uuid",
+];
 
 type DatabricksConfig = {
   host: string;
@@ -161,8 +173,7 @@ function mapEmailRow(
   index: number,
 ): EmailRecord {
   const customerId =
-    pick(row, ["customer_id", "customerid", "user_id", "userid"]) ||
-    `unknown_${index}`;
+    pick(row, CUSTOMER_ID_CANDIDATES) || `unknown_${index}`;
   const customerEmail =
     pick(row, [
       "customer_email",
@@ -207,6 +218,10 @@ function firstExistingColumn(
   return null;
 }
 
+function existingColumns(columns: string[], candidates: string[]): string[] {
+  return candidates.filter((c) => columns.includes(c));
+}
+
 function summarizeCustomersFromEmails(
   emails: EmailRecord[],
 ): CustomerSummary[] {
@@ -233,45 +248,156 @@ function summarizeCustomersFromEmails(
   );
 }
 
+function sampleMissingSecretsMessage(query: string): string {
+  const base =
+    "Showing sample data — Databricks secrets are bound but not filled yet (DATABRICKS_HOST, DATABRICKS_TOKEN, DATABRICKS_HTTP_PATH, DATABRICKS_TABLE). Add them under Apps → App Secrets.";
+  if (query.trim() && UUID_RE.test(query.trim())) {
+    return `${base} This CID/UUID is not in the sample set, so search returns empty until live data is connected.`;
+  }
+  return base;
+}
+
+async function probeColumns(config: DatabricksConfig): Promise<string[]> {
+  const probe = await runStatement(
+    config,
+    `SELECT * FROM ${config.table} LIMIT 1`,
+    [],
+  );
+  return probe.columns;
+}
+
 export async function searchCustomers(
   query: string,
 ): Promise<EmailHistoryResult> {
   const config = readConfig();
   if (!config) {
+    const customers = searchMockCustomers(query);
     return {
       source: "sample",
-      customers: searchMockCustomers(query),
-      message:
-        "Showing sample data. Bind DATABRICKS_HOST, DATABRICKS_TOKEN, and DATABRICKS_HTTP_PATH to query Unity Catalog.",
+      customers,
+      message: sampleMissingSecretsMessage(query),
     };
   }
 
-  const q = query.trim().toLowerCase();
-
-  // Pull a bounded recent window, then filter/group in-process so we don't
-  // depend on exact column names existing for COALESCE/LIKE in SQL.
-  const statement = `
-    SELECT *
-    FROM ${config.table}
-    ORDER BY 1 DESC
-    LIMIT 2000
-  `;
+  const q = query.trim();
 
   try {
-    const { columns, rows } = await runStatement(config, statement, []);
-    const emails = rows.map((row, index) =>
-      mapEmailRow(rowToObject(columns, row), index),
+    const columns = await probeColumns(config);
+    const idCols = existingColumns(columns, CUSTOMER_ID_CANDIDATES);
+    const emailCols = existingColumns(columns, [
+      "customer_email",
+      "email",
+      "to_email",
+      "recipient_email",
+      "recipient",
+    ]);
+    const nameCols = existingColumns(columns, [
+      "customer_name",
+      "name",
+      "recipient_name",
+    ]);
+
+    const searchCols = [...idCols, ...emailCols, ...nameCols].filter((c) =>
+      IDENT_RE.test(c),
     );
-    let customers = summarizeCustomersFromEmails(emails);
-    if (q) {
-      customers = customers.filter(
-        (c) =>
-          c.customerId.toLowerCase().includes(q) ||
-          c.customerEmail.toLowerCase().includes(q) ||
-          c.customerName.toLowerCase().includes(q),
+
+    let statement: string;
+    let parameters: Array<{ name: string; value: string; type: string }>;
+
+    if (!q) {
+      statement = `
+        SELECT *
+        FROM ${config.table}
+        LIMIT 500
+      `;
+      parameters = [];
+    } else if (searchCols.length === 0) {
+      // Fallback: pull a window and filter in process.
+      statement = `
+        SELECT *
+        FROM ${config.table}
+        LIMIT 2000
+      `;
+      parameters = [];
+    } else if (UUID_RE.test(q) || idCols.length > 0) {
+      // Exact match on id-like columns (CID/UUID), plus LIKE on email/name.
+      // If the probe row didn't expose id columns, still try documented defaults.
+      const exactIdCols =
+        idCols.length > 0
+          ? idCols
+          : ["customer_id", "cid"].filter((c) => IDENT_RE.test(c));
+      const exactParts = exactIdCols.map(
+        (col) => `lower(CAST(${col} AS STRING)) = lower(:q)`,
+      );
+      const likeParts = [...emailCols, ...nameCols].map(
+        (col) => `lower(CAST(${col} AS STRING)) LIKE lower(:like)`,
+      );
+      const whereParts = [...exactParts, ...likeParts];
+      if (whereParts.length === 0) {
+        throw new Error("No searchable customer columns found on table");
+      }
+      statement = `
+        SELECT *
+        FROM ${config.table}
+        WHERE ${whereParts.join(" OR ")}
+        LIMIT 500
+      `;
+      parameters = [{ name: "q", value: q, type: "STRING" }];
+      if (likeParts.length > 0) {
+        parameters.push({
+          name: "like",
+          value: `%${q.replace(/[%_]/g, "")}%`,
+          type: "STRING",
+        });
+      }
+    } else {
+      const likeParts = searchCols.map(
+        (col) => `lower(CAST(${col} AS STRING)) LIKE lower(:like)`,
+      );
+      statement = `
+        SELECT *
+        FROM ${config.table}
+        WHERE ${likeParts.join(" OR ")}
+        LIMIT 500
+      `;
+      parameters = [
+        {
+          name: "like",
+          value: `%${q.replace(/[%_]/g, "")}%`,
+          type: "STRING",
+        },
+      ];
+    }
+
+    const { columns: resultCols, rows } = await runStatement(
+      config,
+      statement,
+      parameters,
+    );
+    let emails = rows.map((row, index) =>
+      mapEmailRow(rowToObject(resultCols, row), index),
+    );
+
+    // In-process filter when we had to use the window fallback.
+    if (q && searchCols.length === 0) {
+      const needle = q.toLowerCase();
+      emails = emails.filter(
+        (e) =>
+          e.customerId.toLowerCase().includes(needle) ||
+          e.customerEmail.toLowerCase().includes(needle) ||
+          e.customerName.toLowerCase().includes(needle),
       );
     }
-    return { source: "databricks", customers: customers.slice(0, 50) };
+
+    const customers = summarizeCustomersFromEmails(emails).slice(0, 50);
+    return {
+      source: "databricks",
+      customers,
+      message:
+        customers.length === 0 && q
+          ? `No customers matched “${q}” in ${config.table}.`
+          : undefined,
+    };
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Databricks query failed";
@@ -288,45 +414,48 @@ export async function listEmailsForCustomer(
 ): Promise<EmailHistoryResult> {
   const config = readConfig();
   if (!config) {
+    const emails = getMockEmailsForCustomer(customerId);
     return {
       source: "sample",
-      emails: getMockEmailsForCustomer(customerId),
+      emails,
       message:
-        "Showing sample data. Bind Databricks secrets to load live email history.",
+        emails.length === 0
+          ? sampleMissingSecretsMessage(customerId)
+          : "Showing sample data. Bind Databricks secrets to load live email history.",
     };
   }
 
   try {
-    // Discover a customer_id-like column, then filter with a parameter.
-    const probe = await runStatement(
-      config,
-      `SELECT * FROM ${config.table} LIMIT 1`,
-      [],
-    );
-    const customerCol =
-      firstExistingColumn(probe.columns, [
-        "customer_id",
-        "customerid",
-        "user_id",
-        "userid",
-      ]) || "customer_id";
+    const columns = await probeColumns(config);
+    const idCols = existingColumns(columns, CUSTOMER_ID_CANDIDATES);
+    const customerCols =
+      idCols.length > 0
+        ? idCols
+        : [
+            firstExistingColumn(columns, CUSTOMER_ID_CANDIDATES) ||
+              "customer_id",
+          ];
 
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(customerCol)) {
-      throw new Error("Invalid customer column");
+    for (const col of customerCols) {
+      if (!IDENT_RE.test(col)) throw new Error("Invalid customer column");
     }
+
+    const where = customerCols
+      .map((col) => `CAST(${col} AS STRING) = :customer_id`)
+      .join(" OR ");
 
     const statement = `
       SELECT *
       FROM ${config.table}
-      WHERE CAST(${customerCol} AS STRING) = :customer_id
+      WHERE ${where}
       LIMIT 500
     `;
 
-    const { columns, rows } = await runStatement(config, statement, [
+    const { columns: resultCols, rows } = await runStatement(config, statement, [
       { name: "customer_id", value: customerId, type: "STRING" },
     ]);
     const emails = rows
-      .map((row, index) => mapEmailRow(rowToObject(columns, row), index))
+      .map((row, index) => mapEmailRow(rowToObject(resultCols, row), index))
       .sort((a, b) => b.sendDate.localeCompare(a.sendDate));
     return { source: "databricks", emails };
   } catch (error) {
